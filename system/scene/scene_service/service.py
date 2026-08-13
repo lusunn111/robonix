@@ -15,15 +15,16 @@ import contextlib
 import faulthandler
 import json
 import logging
+import math
 import os
 import signal
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import uvicorn  # used for the web debug UI; cap owns the MCP HTTP server
 
-# torch + open3d C-extension calls can segfault on driver / kernel
+# GPU extension calls can segfault on driver / kernel
 # mismatches. Without faulthandler, exit 139 lands without a Python
 # trace and we have to guess. Enable it as early as possible so the C
 # stack lands in scene's stderr the moment a SIGSEGV/SIGFPE hits.
@@ -39,7 +40,13 @@ from . import mcp_tools
 from . import web as web_ui
 from .annotations import AnnotationStore
 from .ingest.capabilities import plan_perception, provider_for_kind
+from .ingest.perception_profiles import resolve_perception_profile
+from .ingest.perception_tuning import (
+    DEPRECATED_ASSOCIATION_KEYS,
+    PerceptionTuning,
+)
 from .map_binding import MapBinding, choose_map_binding, read_latched_lifecycle
+from .object_watchdog import ObjectWatchdog
 from .robot_geometry import RobotGeometryState, reconcile_robot_geometry
 from .ingest.perception_concept_graphs import ConceptGraphsDetector
 from .ingest.perception_vlm import VLMObjectDetector, _CamIntrinsics
@@ -571,6 +578,49 @@ async def _start_ros_ingest(
     )
     if pose_max_age_s <= 0.0:
         raise ValueError("pose_max_age_s must be greater than zero")
+    perception_cfg = config.get("perception") or {}
+    if not isinstance(perception_cfg, dict):
+        raise ValueError("perception must be a mapping")
+    perception_profile = resolve_perception_profile(
+        perception_cfg,
+        environment_default=os.environ.get("SCENE_PERCEPTION_PROFILE", ""),
+    )
+    perception_profile_name = str(perception_profile["name"])
+    # One validated record for every perception knob. Ranges are checked here,
+    # once, against the resolved profile: a bad deployment value fails the boot
+    # naming the offending `perception.…` path rather than being silently
+    # clamped into range inside the detector.
+    perception_tuning = PerceptionTuning.from_config(
+        perception_cfg,
+        profile=perception_profile,
+        detect_period_env=os.environ.get("SCENE_DETECT_PERIOD_S", ""),
+        yolo_weights_env=(
+            os.environ.get("SCENE_YOLO_WORLD_WEIGHTS_JETSON", "")
+            if perception_profile_name == "jetson"
+            else (
+                os.environ.get("SCENE_YOLO_WORLD_WEIGHTS_FULL", "")
+                or os.environ.get("SCENE_YOLO_WORLD_WEIGHTS", "")
+            )
+        ),
+        tensor_rt_cache_dir=os.environ.get("SCENE_TENSORRT_CACHE_DIR", ""),
+        inference_precision_env=os.environ.get(
+            "SCENE_INFERENCE_PRECISION", ""
+        ),
+        tensor_rt_env=os.environ.get("SCENE_TENSORRT", ""),
+    )
+    association_cfg = perception_cfg.get("association") or {}
+    for legacy_identity_key in DEPRECATED_ASSOCIATION_KEYS:
+        if legacy_identity_key in association_cfg:
+            log.warning(
+                "perception.association.%s is deprecated and ignored; "
+                "Scene identity is class-agnostic",
+                legacy_identity_key,
+            )
+    if "rebase_map_corrections" in (perception_cfg.get("geometry") or {}):
+        log.warning(
+            "perception.geometry.rebase_map_corrections is deprecated and "
+            "ignored; historical map-frame geometry is immutable"
+        )
 
     # ── self-pose bridge ───────────────────────────────────────────────────
     # Polls hub.latest("pose") at 5 Hz and feeds the SelfTracker. Pose
@@ -591,6 +641,13 @@ async def _start_ros_ingest(
             name="scene-self-pose",
         )
     )
+
+    if not perception_profile["enabled"]:
+        log.info(
+            "[scene] perception profile=lite: object perception disabled; "
+            "pose, rooms, annotations, map binding, and Scene APIs remain active"
+        )
+        return hub, None, bg_tasks
 
     # Perception startup races with camera primitive cap registration:
     # the chassis cap usually shows up first (its `pose`/`odom` topics
@@ -746,17 +803,12 @@ async def _start_ros_ingest(
             world_frame_fn=lambda: self_tracker.world_frame_id,
             on_detections=lambda dets: _ingest_detections(registry, dets),
             registry=registry,
+            tuning=perception_tuning,
             # Pass the hub so the detector can resolve camera→world from the
             # authoritative TF tree. The pose + camera-extrinsics contracts
             # remain a validated compatibility fallback when TF is unavailable.
             robot_base_frame_fn=_active_base_frame,
             hub=hub,
-            # Detection cadence. The default 0.6 s keeps objects fresh but runs
-            # YOLO+CLIP on the GPU continuously; on a shared Jetson GPU that
-            # starves co-located GPU work (e.g. FunASR ASR), making voice slow.
-            # Raise SCENE_DETECT_PERIOD_S (e.g. 2.0) to free the GPU when running
-            # speech + perception together.
-            period_s=float(os.environ.get("SCENE_DETECT_PERIOD_S", "") or 0.6),
             pose_max_age_s=pose_max_age_s,
             camera_frame=camera_frame,
             base_frame=configured_base_frame or None,
@@ -1214,6 +1266,7 @@ async def _lifecycle_watch(
     live_binding: Optional[dict] = None,
     ops_lock: Optional[asyncio.Lock] = None,
     semantic_hold: Optional[dict] = None,
+    derived_state_reset: Optional[Callable[[], Awaitable[None]]] = None,
     interval_s: float = 5.0,
 ) -> None:
     """React to map-frame epoch changes and external map switches."""
@@ -1231,11 +1284,13 @@ async def _lifecycle_watch(
     last_warned: Optional[tuple] = None
 
     async def _flush_registry(why: str) -> bool:
-        if registry is None:
-            return True
         try:
-            async with registry.lock():
-                dropped = registry.clear_objects()
+            if derived_state_reset is not None:
+                await derived_state_reset()
+            dropped = 0
+            if registry is not None:
+                async with registry.lock():
+                    dropped = registry.clear_objects()
             log.warning(
                 "[scene] flushed %d mis-anchored object(s) %s", dropped, why
             )
@@ -1440,10 +1495,12 @@ async def _run_active(config: dict) -> None:
         log.warning(
             "[scene] mapping broadcasts an EPHEMERAL session (empty map_id) "
             "while scene binds %r from %s — objects stored under this id "
-            "won't re-anchor across boots; set mapping's config.map_id to "
-            "match",
+            "won't re-anchor across boots; Save the current mapping session "
+            "as %r first, then Load that saved map or restart in localization "
+            "mode",
             binding.map_id,
             binding.source,
+            binding.map_id,
         )
 
     obj_store = None
@@ -1587,17 +1644,18 @@ async def _run_active(config: dict) -> None:
     bg_tasks = [
         geometry_task,
         asyncio.create_task(_stale_tick(registry), name="scene-stale-tick"),
-        asyncio.create_task(
-            _lifecycle_watch(
-                hub,
-                binding,
-                anno_store,
-                registry=registry,
-                live_binding=live_binding,
-                ops_lock=map_ops_lock,
-                semantic_hold=semantic_hold,
-            ),
-            name="scene-lifecycle-watch",
+        # Preserve the stable-dev Scene-to-Memory demo bridge while the Scene
+        # runtime itself follows the shared Driver lifecycle above.
+        *(
+            [
+                asyncio.create_task(
+                    ObjectWatchdog(registry=registry, hub=hub).run(),
+                    name="object-watchdog",
+                )
+            ]
+            if os.environ.get("SCENE_OBJECT_WATCHDOG", "1").lower()
+            in ("1", "true", "yes")
+            else []
         ),
         # Background reconciler: keeps scene's hub adding subscriptions
         # for new ROS2 topic_outs that appear on atlas after start
@@ -1615,11 +1673,6 @@ async def _run_active(config: dict) -> None:
         ),
         *ingest_bg,
     ]
-    # These tasks are fire-and-forget: nothing awaits them, so an uncaught
-    # exception would otherwise vanish until shutdown (the failure mode of
-    # the failure-detectors themselves). Surface any death immediately.
-    for _t in bg_tasks:
-        _t.add_done_callback(_log_bg_task_exit)
 
     # ── Relation layer ───────────────────────────────────────────────
     # Fast geometric relations (contact/containment + reachable_by) are
@@ -1642,8 +1695,48 @@ async def _run_active(config: dict) -> None:
         map_id,
     )
     mcp_tools.attach_scene_graph_store(sg_store)
+    from .object_mutations import ObjectMutationCoordinator
+
+    object_mutations = ObjectMutationCoordinator(
+        registry=registry,
+        detector=perception,
+        scene_graph_store=sg_store,
+        live_binding=live_binding,
+        ops_lock=map_ops_lock,
+        semantic_hold=semantic_hold,
+        object_store=obj_store,
+        map_meta=map_meta,
+    )
+    mcp_tools.attach_object_mutations(object_mutations)
     geo_loop = GeometricRelationLoop(registry, sg_store)
     await geo_loop.start()
+
+    async def _reset_derived_state() -> None:
+        reset = getattr(perception, "reset_derived_state", None)
+        if reset is not None:
+            await reset()
+        sg_store.clear_derived_state()
+
+    bg_tasks.append(
+        asyncio.create_task(
+            _lifecycle_watch(
+                hub,
+                binding,
+                anno_store,
+                registry=registry,
+                live_binding=live_binding,
+                ops_lock=map_ops_lock,
+                semantic_hold=semantic_hold,
+                derived_state_reset=_reset_derived_state,
+            ),
+            name="scene-lifecycle-watch",
+        )
+    )
+    # These tasks are fire-and-forget: nothing awaits them, so an uncaught
+    # exception would otherwise vanish until shutdown (the failure mode of
+    # the failure-detectors themselves). Surface any death immediately.
+    for _t in bg_tasks:
+        _t.add_done_callback(_log_bg_task_exit)
 
     # ── Scene Graph (optional LLM enrichment of the residual) ────────
     sg_stop: asyncio.Event | None = None
@@ -1713,6 +1806,8 @@ async def _run_active(config: dict) -> None:
             ops_lock=map_ops_lock,
             semantic_hold=semantic_hold,
             robot_geometry=robot_geometry,
+            derived_state_reset=_reset_derived_state,
+            object_mutations=object_mutations,
         )
         web_uv = uvicorn.Config(
             app=web_app,
@@ -1749,6 +1844,7 @@ async def _run_active(config: dict) -> None:
         web_task=web_task,
         object_store=obj_store,
     )
+    mcp_tools.attach_object_mutations(None)
 
 
 async def _run() -> None:
@@ -1767,12 +1863,17 @@ async def _run() -> None:
     # @scene.mcp(), so declare their existing metadata after bootstrap.
     scene_tools = (
         mcp_tools.list_objects,
+        mcp_tools.list_regions,
         mcp_tools.goal_near,
         mcp_tools.goal_room,
         mcp_tools.get_scene_graph,
         mcp_tools.get_object_context,
         mcp_tools.get_robot_context,
         mcp_tools.list_relations,
+        mcp_tools.update_object_label,
+        mcp_tools.update_object_geometry,
+        mcp_tools.delete_object,
+        mcp_tools.flush_objects,
     )
     for fn in scene_tools:
         cid = getattr(fn, "_robonix_contract_id", None)

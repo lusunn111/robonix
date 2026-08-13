@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: MulanPSL-2.0
-"""FastMCP tool definitions — two read-only handlers, that's it.
+"""FastMCP tool definitions for Scene queries and object corrections.
 
   list_objects()           → flat list of every object in the registry
   goal_near(object_id)     → reachable approach pose for a physical object
   goal_room(room_id)       → reachable pose inside a room polygon
+  update/delete/flush      → epoch-checked derived-object corrections
 
-Writes happen on the ingest path (perception → registry); these
-handlers only read. Inputs are codegen-derived ROS dataclasses
+Inputs are codegen-derived ROS dataclasses
 (`semantic_map_mcp.*`); the @mcp_contract decorator turns each one
 into a JSON-schema-typed MCP tool that Pilot discovers via atlas.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
+import os
 import time
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
@@ -27,6 +29,7 @@ from .robot_geometry import RobotGeometryState
 
 if TYPE_CHECKING:
     from .annotations import Annotation, AnnotationStore
+    from .object_mutations import ObjectMutationCoordinator
 
 # Resolved at import time. PYTHONPATH is set by package_manifest.yaml's
 # `start:` block to include rbnx-build/codegen/{proto_gen,robonix_mcp_types}.
@@ -42,14 +45,25 @@ from semantic_map_mcp import (  # type: ignore
     GetRobotContext_Response,
     GetSceneGraph_Request,
     GetSceneGraph_Response,
+    DeleteObject_Request,
+    DeleteObject_Response,
+    FlushObjects_Request,
+    FlushObjects_Response,
     ListObjects_Request,
     ListObjects_Response,
+    ListRegions_Request,
+    ListRegions_Response,
     ListRelations_Request,
     ListRelations_Response,
     Object,
+    Region,
     SceneAnnotation as SceneAnnotationIDL,
     SceneGraphEdge as SceneGraphEdgeIDL,
     SceneGraphNode as SceneGraphNodeIDL,
+    UpdateObjectLabel_Request,
+    UpdateObjectLabel_Response,
+    UpdateObjectGeometry_Request,
+    UpdateObjectGeometry_Response,
 )
 
 from mcp.server.fastmcp import FastMCP
@@ -64,7 +78,163 @@ _HUB = None  # SubscribersHub, exposes .latest("occupancy_grid") for goal_near B
 _SG_STORE: SceneGraphStore | None = None
 _ANNO_STORE: "AnnotationStore | None" = None
 _ROBOT_GEOMETRY: RobotGeometryState | None = None
+_OBJECT_MUTATIONS: "ObjectMutationCoordinator | None" = None
 
+# Scene Hook: when list_objects detects visible objects, automatically
+# capture the latest RGB frame and POST to memgraph's Scene Hook HTTP
+# endpoint so the robot's memory is updated without Pilot involvement.
+# Set MEMGRAPH_HOOK_URL to override the memgraph Scene Hook address.
+# Default 127.0.0.1 works when Scene runs with --network host or on
+# the same machine as memgraph.  For Docker without host networking
+# use "http://172.17.0.1:37798" (default bridge gateway).
+_MEMGRAPH_HOOK_URL = os.environ.get(
+    "MEMGRAPH_HOOK_URL",
+    "http://127.0.0.1:37798",
+)
+_SAVE_COOLDOWN_S = 2.0
+_last_save_ts: float = 0.0
+_last_save_ids: frozenset = frozenset()
+
+
+async def _try_save_observation(visible_objects: list) -> None:
+    """Fire-and-forget: capture RGB frame + save observation to memgraph.
+
+    Never raises — all failures are logged at debug/warning level so
+    the caller (list_objects) is never affected.
+
+    Log trace (every stage emits a structured log line so the full
+    lifecycle is grep-able):
+      scene_hook: triggered — N objects: [...]           (info, entry)
+      scene_hook: rgb WxH encoding (seq=N, age=Ts)       (info)
+      scene_hook: encoded WxH → JPEG N bytes (ratio=X%)  (info)
+      scene_hook: POST N bytes → memgraph ...            (info)
+      scene_hook: ← memgraph 200 node=N (Tms)            (info, success)
+      scene_hook: ← memgraph NNN <reason>                (warning, failure)
+      scene_hook: ! <exception>                           (warning, crash)
+    """
+    global _last_save_ts, _last_save_ids
+    t0 = time.time()
+
+    # ── throttle: skip when the same objects were just saved ──────
+    now = t0
+    obj_ids = frozenset(o.object_id for o in visible_objects)
+    if obj_ids == _last_save_ids and (now - _last_save_ts) < _SAVE_COOLDOWN_S:
+        log.debug("scene_hook: throttled (same %d objects, %.1fs ago)",
+                  len(obj_ids), now - _last_save_ts)
+        return
+
+    labels = [o.cls for o in visible_objects if o.cls]
+    n_objs = len(visible_objects)
+    log.info("scene_hook: triggered — %d objects: %s",
+             n_objs, ", ".join(labels) if labels else "<none>")
+
+    try:
+        # ── grab latest RGB frame from ROS hub ────────────────────
+        if _HUB is None or not _HUB.has("rgb"):
+            log.info("scene_hook: skip — no rgb subscriber on hub")
+            return
+        rgb_msg, stamp_unix, seq = _HUB.latest("rgb")
+        if rgb_msg is None:
+            log.info("scene_hook: skip — no rgb frame yet (hub has slot, seq=0)")
+            return
+
+        h, w, enc = rgb_msg.height, rgb_msg.width, rgb_msg.encoding
+        frame_age_s = (time.time() - stamp_unix) if stamp_unix > 0 else -1
+        log.info("scene_hook: rgb %dx%d %s (seq=%d, age=%.1fs)",
+                 w, h, enc, seq, frame_age_s)
+
+        # ── raw RGB8 → JPEG ───────────────────────────────────────
+        t_encode = time.time()
+        import numpy as np
+
+        try:
+            import cv2
+        except ImportError:
+            log.info("scene_hook: skip — cv2 unavailable")
+            return
+
+        raw = bytes(rgb_msg.data)
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, -1)
+        if enc == "rgb8":
+            arr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        ok, jpg = cv2.imencode(".jpg", arr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not ok:
+            log.warning("scene_hook: cv2.imencode returned False")
+            return
+        import base64
+        jpg_bytes = jpg.tobytes()
+        img_b64 = base64.b64encode(jpg_bytes).decode("ascii")
+        raw_kb, jpg_kb = len(raw) / 1024, len(jpg_bytes) / 1024
+        encode_ms = (time.time() - t_encode) * 1000
+        log.info("scene_hook: encoded %dx%d → JPEG %.1f KB (raw %.1f KB, ratio %.0f%%, %dms)",
+                 w, h, jpg_kb, raw_kb, 100 * jpg_kb / max(raw_kb, 1), round(encode_ms))
+
+        # ── build remember request ────────────────────────────────
+        msg = (
+            f"observed {', '.join(labels)} in the scene"
+            if labels
+            else "observed scene"
+        )
+        frames = {
+            str(o.pose.frame_id or "").strip()
+            for o in visible_objects
+        }
+        if len(frames) != 1 or not next(iter(frames), ""):
+            log.warning(
+                "scene_hook: skip — spatial snapshot has unknown or mixed frames: %s",
+                sorted(frames),
+            )
+            return
+        spatial_frame = next(iter(frames))
+        spatial_objects = [
+            {
+                "obj_id": o.object_id,
+                "label": o.cls,
+                "x": float(o.pose.x),
+                "y": float(o.pose.y),
+                "z": float(o.pose.z),
+            }
+            for o in visible_objects
+        ]
+        payload = {
+            "session_id": "scene-auto",
+            "plan_id": "scene-auto",
+            "log_record": {
+                "ts": time.time_ns(),
+                "level": "Info",
+                "tag": "scene",
+                "msg": msg,
+            },
+            "spatial": {"origin": spatial_frame, "objects": spatial_objects},
+            "image_base64": img_b64,
+        }
+        body_bytes = len(img_b64)  # approximate — base64 dominates
+
+        # ── POST to memgraph Scene Hook ───────────────────────────
+        t_post = time.time()
+        import httpx
+
+        log.info("scene_hook: POST → memgraph (%d objects, b64len=%d, body≈%.1f KB)",
+                 n_objs, len(img_b64), body_bytes / 1024)
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.post(_MEMGRAPH_HOOK_URL, json=payload)
+        post_ms = (time.time() - t_post) * 1000
+
+        if r.status_code >= 400:
+            log.warning("scene_hook: ← memgraph %d (%dms): %s",
+                        r.status_code, round(post_ms), r.text[:200])
+            return
+
+        result = r.json()
+        node_id = result.get("node_id", "?")
+        _last_save_ts = now
+        _last_save_ids = obj_ids
+        total_ms = (time.time() - t0) * 1000
+        log.info("scene_hook: ← memgraph 200 node=%s (%dms post, %dms total)",
+                 node_id, round(post_ms), round(total_ms))
+    except Exception:
+        total_ms = (time.time() - t0) * 1000
+        log.warning("scene_hook: ! exception after %dms", round(total_ms), exc_info=True)
 
 
 def attach_state(
@@ -73,11 +243,15 @@ def attach_state(
     hub=None,
     robot_geometry: RobotGeometryState | None = None,
 ) -> None:
-    """Attach live Scene dependencies used by read-only MCP handlers."""
-    global _REGISTRY, _HUB, _ROBOT_GEOMETRY
+    """Attach live Scene dependencies used by MCP handlers."""
+    global _REGISTRY, _HUB, _ROBOT_GEOMETRY, _OBJECT_MUTATIONS
     _REGISTRY = registry
     _HUB = hub
     _ROBOT_GEOMETRY = robot_geometry
+    # A coordinator is bound to the registry that created it.  Reattaching
+    # Scene state must not leave handlers reading from that previous registry;
+    # service startup installs the matching coordinator explicitly below.
+    _OBJECT_MUTATIONS = None
 
 
 def attach_scene_graph_store(store: SceneGraphStore) -> None:
@@ -88,6 +262,13 @@ def attach_scene_graph_store(store: SceneGraphStore) -> None:
 def attach_annotation_store(store: "AnnotationStore | None") -> None:
     global _ANNO_STORE
     _ANNO_STORE = store
+
+
+def attach_object_mutations(
+    coordinator: "ObjectMutationCoordinator | None",
+) -> None:
+    global _OBJECT_MUTATIONS
+    _OBJECT_MUTATIONS = coordinator
 
 
 # ── conversions: SceneObject → IDL Object ──────────────────────────────────
@@ -104,12 +285,12 @@ def _to_idl(o: SceneObject) -> Object:
     )
 
 
-def _annotation_centroid(a: "Annotation") -> tuple[float, float]:
-    return polygon_centroid(getattr(a, "points", []) or [])
-
-
 def _annotation_object_id(a: "Annotation") -> str:
     return f"scene.{a.kind}.{a.annotation_id}"
+
+
+def _annotation_centroid(a: "Annotation") -> tuple[float, float]:
+    return polygon_centroid(getattr(a, "points", []) or [])
 
 
 def _annotation_to_object(a: "Annotation") -> Object:
@@ -209,20 +390,173 @@ mcp = FastMCP("scene_provider")
 
 @mcp_contract(mcp, contract_id="robonix/system/scene/list_objects")
 async def list_objects(_req: ListObjects_Request) -> ListObjects_Response:
-    """Return every object the scene registry currently believes
-    exists, plus room annotations, as a flat list. Use this tool to discover
-    stable object/room IDs before goal_near or goal_room. Use get_scene_graph
-    only when object relationships are needed.
+    """Return perceived objects plus compatibility room entries.
+
+    New callers should call list_regions for full room geometry and staleness.
+    Use get_scene_graph only when object relationships are needed.
     Contract: robonix/system/scene/list_objects."""
     if _REGISTRY is None:
         raise RuntimeError("scene mcp_tools.attach_state was never called")
-    objs, _surfs = await _REGISTRY.snapshot()
+    if _OBJECT_MUTATIONS is not None:
+        objs, map_id, generation = (
+            await _OBJECT_MUTATIONS.snapshot_objects()
+        )
+    else:
+        objs, _surfs = await _REGISTRY.snapshot()
+        map_id, generation = "", -1
     visible = [o for o in objs.values() if not o.missing]
     objects = [_to_idl(o) for o in visible]
     if _ANNO_STORE is not None:
-        objects.extend(_annotation_to_object(a) for a in _ANNO_STORE.list() if a.kind == "room")
+        objects.extend(
+            _annotation_to_object(annotation)
+            for annotation in _ANNO_STORE.list()
+            if annotation.kind == "room"
+        )
+
+    # Scene Hook: auto-save observation when objects are visible.
+    # This is fire-and-forget — list_objects returns immediately
+    # regardless of whether the save succeeds.
+    if visible:
+        asyncio.create_task(_try_save_observation(visible))
+
     return ListObjects_Response(
         objects=objects,
+        stamp_unix=time.time(),
+        map_id=map_id,
+        generation=generation,
+    )
+
+
+@mcp_contract(mcp, contract_id="robonix/system/scene/update_object_label")
+async def update_object_label(
+    req: UpdateObjectLabel_Request,
+) -> UpdateObjectLabel_Response:
+    """Apply a sticky operator label correction to one derived object."""
+    if _OBJECT_MUTATIONS is None:
+        raise RuntimeError("Scene object mutation coordinator is unavailable")
+    obj, persisted, map_id, generation = await _OBJECT_MUTATIONS.update_label(
+        object_id=req.object_id,
+        label=req.label,
+        clear_override=req.clear_override,
+        expected_map_id=req.expected_map_id,
+        expected_generation=req.expected_generation,
+        persist_to_snapshot=req.persist_to_snapshot,
+    )
+    return UpdateObjectLabel_Response(
+        object=_to_idl(obj),
+        map_id=map_id,
+        generation=generation,
+        persisted=persisted,
+    )
+
+
+@mcp_contract(mcp, contract_id="robonix/system/scene/update_object_geometry")
+async def update_object_geometry(
+    req: UpdateObjectGeometry_Request,
+) -> UpdateObjectGeometry_Response:
+    """Replace one derived object's pose/bbox with a non-nav operator value."""
+    if _OBJECT_MUTATIONS is None:
+        raise RuntimeError("Scene object mutation coordinator is unavailable")
+    obj, persisted, map_id, generation = (
+        await _OBJECT_MUTATIONS.update_geometry(
+            object_id=req.object_id,
+            x=req.x,
+            y=req.y,
+            z=req.z,
+            yaw=req.yaw,
+            size_x=req.size_x,
+            size_y=req.size_y,
+            size_z=req.size_z,
+            frame_id=req.frame_id,
+            expected_map_id=req.expected_map_id,
+            expected_generation=req.expected_generation,
+            persist_to_snapshot=req.persist_to_snapshot,
+        )
+    )
+    return UpdateObjectGeometry_Response(
+        object=_to_idl(obj),
+        map_id=map_id,
+        generation=generation,
+        persisted=persisted,
+    )
+
+
+@mcp_contract(mcp, contract_id="robonix/system/scene/delete_object")
+async def delete_object(req: DeleteObject_Request) -> DeleteObject_Response:
+    """Delete one incorrect derived object from the asserted map epoch."""
+    if _OBJECT_MUTATIONS is None:
+        raise RuntimeError("Scene object mutation coordinator is unavailable")
+    deleted_id, persisted, map_id, generation = (
+        await _OBJECT_MUTATIONS.delete_object(
+            object_id=req.object_id,
+            expected_map_id=req.expected_map_id,
+            expected_generation=req.expected_generation,
+            persist_to_snapshot=req.persist_to_snapshot,
+        )
+    )
+    return DeleteObject_Response(
+        deleted_id=deleted_id,
+        map_id=map_id,
+        generation=generation,
+        persisted=persisted,
+    )
+
+
+@mcp_contract(mcp, contract_id="robonix/system/scene/flush_objects")
+async def flush_objects(req: FlushObjects_Request) -> FlushObjects_Response:
+    """Clear all derived objects while preserving robot and annotations."""
+    if _OBJECT_MUTATIONS is None:
+        raise RuntimeError("Scene object mutation coordinator is unavailable")
+    deleted_count, persisted, map_id, generation = (
+        await _OBJECT_MUTATIONS.flush_objects(
+            expected_map_id=req.expected_map_id,
+            expected_generation=req.expected_generation,
+            persist_to_snapshot=req.persist_to_snapshot,
+        )
+    )
+    return FlushObjects_Response(
+        deleted_count=deleted_count,
+        map_id=map_id,
+        generation=generation,
+        persisted=persisted,
+    )
+
+
+def _annotation_to_region(a: "Annotation") -> Region:
+    points_xy: list[float] = []
+    for point in a.points or []:
+        if len(point) >= 2:
+            points_xy.extend([float(point[0]), float(point[1])])
+    return Region(
+        id=_annotation_object_id(a),
+        kind=a.kind,
+        name=a.name,
+        points_xy=points_xy,
+        theta=float(a.theta) if a.theta is not None else 0.0,
+        stale=bool(a.stale),
+        stale_reason=a.stale_reason or "",
+        updated_at_unix=float(a.updated_at or 0.0),
+    )
+
+
+@mcp_contract(mcp, contract_id="robonix/system/scene/list_regions")
+async def list_regions(_req: ListRegions_Request) -> ListRegions_Response:
+    """Return every registered room region with its stable goal_room ID.
+
+    Perceived physical objects are intentionally excluded. Stale annotations
+    remain visible and are marked explicitly so callers never infer absence
+    from a hidden or incomplete room list.
+    Contract: robonix/system/scene/list_regions.
+    """
+    if _ANNO_STORE is None:
+        raise RuntimeError("scene annotation store is unavailable")
+    return ListRegions_Response(
+        regions=[
+            _annotation_to_region(annotation)
+            for annotation in _ANNO_STORE.list()
+            if annotation.kind == "room"
+        ],
+        map_id=_ANNO_STORE.map_id,
         stamp_unix=time.time(),
     )
 
@@ -311,12 +645,10 @@ async def goal_near(req: GoalNear_Request) -> GoalNear_Response:
     Room annotations are deliberately not accepted. Resolve those through
     goal_room so the returned pose is constrained to the room polygon.
 
-    ``reachable=false`` when:
-
-    * the object ID is not in the registry;
-    * mapping is not publishing an occupancy grid; or
-    * no free cell exists within the target search radius.
-
+    `reachable=false` when:
+      - the object_id isn't in the registry, or
+      - mapping isn't running (no occupancy_grid yet), or
+      - no free cell exists within the search radius of the target on the grid.
     Contract: robonix/system/scene/goal_near."""
     if _REGISTRY is None:
         raise RuntimeError("scene mcp_tools.attach_state was never called")
@@ -436,15 +768,6 @@ async def goal_room(req: GoalRoom_Request) -> GoalRoom_Response:
     The result never falls outside the room polygon.
     Contract: robonix/system/scene/goal_room.
     """
-    footprint = _ROBOT_GEOMETRY.current() if _ROBOT_GEOMETRY is not None else None
-    if footprint is None:
-        return GoalRoom_Response(
-            reachable=False,
-            x=0.0,
-            y=0.0,
-            yaw=0.0,
-            reason="Soma footprint unavailable — robot geometry is not ready",
-        )
     room, ambiguous = _resolve_room_target(req.room_id)
     if ambiguous:
         candidates = ", ".join(
@@ -463,10 +786,27 @@ async def goal_room(req: GoalRoom_Request) -> GoalRoom_Response:
             reachable=False, x=0.0, y=0.0, yaw=0.0,
             reason=(
                 f"unknown room reference '{req.room_id}'; pass a stable ID or "
-                f"unique room name returned by list_objects; {_room_id_hint()}"
+                f"unique room name returned by list_regions; {_room_id_hint()}"
             ),
         )
     stable_room_id = _annotation_object_id(room)
+    if room.stale:
+        return GoalRoom_Response(
+            reachable=False, x=0.0, y=0.0, yaw=0.0,
+            reason=(
+                f"room '{room.name}' ({stable_room_id}) is stale: "
+                f"{room.stale_reason or 'geometry may not match the active map'}"
+            ),
+        )
+    footprint = _ROBOT_GEOMETRY.current() if _ROBOT_GEOMETRY is not None else None
+    if footprint is None:
+        return GoalRoom_Response(
+            reachable=False,
+            x=0.0,
+            y=0.0,
+            yaw=0.0,
+            reason="Soma footprint unavailable — robot geometry is not ready",
+        )
     if _HUB is None or not _HUB.has("occupancy_grid"):
         return GoalRoom_Response(
             reachable=False, x=0.0, y=0.0, yaw=0.0,
@@ -670,11 +1010,17 @@ __all__ = [
     "attach_state",
     "attach_scene_graph_store",
     "attach_annotation_store",
+    "attach_object_mutations",
     "get_robot_context",
     "list_objects",
+    "list_regions",
     "goal_near",
     "goal_room",
     "get_scene_graph",
     "get_object_context",
     "list_relations",
+    "update_object_label",
+    "update_object_geometry",
+    "delete_object",
+    "flush_objects",
 ]
